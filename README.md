@@ -24,11 +24,21 @@ Python 包目录名仍是 `app`，启动方式见下方的 `start.bat` / `start.
 
 本仓库不包含任何作品正文、大纲、思路、人物卡、本章摘要、插图或文风样本，也不包含模型权重。请自行准备模型，并在写作页中添加你自己的文风样本。
 
+## 写作模型怎么选
+
+页面左侧「生成参数」可以切换本机写作模型；换一个会卸载当前 llama 并加载所选 GGUF。三种都走同一套思路、大纲和写作约定：
+
+- **想快速写文：推荐 Qwen4 35B-A3B**（例如 `Qwen4-35B-A3B-UD-IQ4_XS`）。这是 MoE，每步只激活约 30 亿参数，思考和出字都快，适合先铺开草稿。
+- **想写得更完整、语气更稳：推荐 Qwen3.8 27B**（例如 `unsloth/Qwen3.8-27B-GGUF` 的 `UD-Q5_K_M`）。稠密 27B，中文长篇续写通常更扎实，速度会慢一些。
+- GLM-4.7-Flash 可作为对照。在 24GB 显存 / 32GB 内存这一档机器上，Qwen4 + 64k 上下文已经接近上限。
+
+请自行从 Hugging Face 等来源下载 GGUF，不要把权重放进本仓库。
+
 ## 环境要求
 
 - Windows 是主要开发与使用环境；也可用 Linux / macOS。需要 Python 3.10 或更高（在 Python 3.12 上开发）
 - 一个与 llama.cpp 兼容、提供 OpenAI 风格接口的本地服务，默认地址为 `http://127.0.0.1:8080`
-- 一个 GGUF 写作模型。推荐有 GPU。示例模型：`unsloth/Qwen3.8-27B-GGUF` 的 `UD-Q5_K_M` 量化（请自行从 Hugging Face 等来源下载，不要把权重放进本仓库）
+- 一个 GGUF 写作模型。推荐有 GPU。快速写文用 Qwen4 35B-A3B，更完整用 Qwen3.8 27B（见上一节）
 - 导出全书 PDF 需要 `reportlab` 和 `pillow`（已写入 `requirements.txt`），以及本机的中文字体（Windows 优先使用微软雅黑 / 宋体；macOS / Linux 会尝试 Noto CJK 等常见字体）
 - 出插图为可选项，需要本机安装 [ComfyUI](https://github.com/comfyanonymous/ComfyUI)，并备好 **Qwen Image Edit 2511** 及相关编码器、VAE、可选 Lightning LoRA
 - 现代浏览器
@@ -124,7 +134,7 @@ set NOVEL_WRITER_ARTICLE_ROOT=%USERPROFILE%\Article
 
 ## 写作流水线
 
-可在页面左侧（或每本书的 `settings.json`）调整目标字数、温度（temperature）、是否启用思考（thinking）、写作模型地址（默认 `http://127.0.0.1:8080`），以及选用的文风样本。
+可在页面左侧（或每本书的 `settings.json`）调整目标字数、温度（temperature）、是否启用思考（thinking）、当前写作模型（Qwen4 求快 / Qwen3.8 求完整）、写作模型地址（默认 `http://127.0.0.1:8080`），以及选用的文风样本。
 
 - **思路**：先写下故事的核心设想。
 - **世界观与人物**（可选）：根据思路生成设定和人物卡，生成后可继续编辑；人物卡支持补丁与确认。

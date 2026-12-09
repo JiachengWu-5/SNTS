@@ -215,6 +215,19 @@ input:focus, textarea:focus { outline: 2px solid #e8c8be; border-color: var(--ac
   padding: 8px 10px;
   cursor: pointer;
 }
+.book-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.book-list li.empty { display: block; cursor: default; color: var(--muted); }
+.book-list .book-info { flex: 1; min-width: 0; }
+.book-list .book-delete {
+  flex-shrink: 0;
+  color: var(--danger);
+  border-color: rgba(155, 44, 44, 0.28);
+}
+.book-list .book-delete:hover { background: rgba(155, 44, 44, 0.08); }
 .book-list li:hover, .chapter-list li:hover { background: rgba(138, 59, 45, 0.06); }
 .book-list li.active, .chapter-list li.active { background: var(--accent-soft); }
 .book-list .name, .chapter-list .name { display: block; font-weight: 600; }
@@ -228,6 +241,15 @@ input:focus, textarea:focus { outline: 2px solid #e8c8be; border-color: var(--ac
 
 .field { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--muted); margin-bottom: 12px; }
 .field input[type="range"] { width: 100%; }
+.field select {
+  width: 100%;
+  padding: 6px 8px;
+  font: inherit;
+  color: inherit;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
 .toggle { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; margin: 8px 0 14px; }
 .toggle input { margin-top: 3px; }
 
@@ -1060,4 +1082,19 @@ body.lightbox-open { overflow: hidden; }
     width: 100%;
     margin-bottom: env(safe-area-inset-bottom);
   }
+}
+
+
+.thinking-log {
+  margin: 8px 0 0;
+  max-height: 220px;
+  overflow: auto;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #111827;
+  color: #d1d5db;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
 }

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+from pathlib import Path
+import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
@@ -18,6 +21,25 @@ from app.config import (
 from app.textutil import count_hanzi, estimate_tokens
 
 logger = logging.getLogger("novel_writer.llm")
+
+def _append_thinking_log(text: str) -> None:
+    """Append model thinking snippets continuously for terminal tailing."""
+    raw = text or ""
+    if not raw:
+        return
+    override = os.environ.get("NOVEL_WRITER_THINKING_LOG")
+    path = Path(override) if override else Path(r"D:/Article/书4-GLM/_thinking.log")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as f:
+            f.write(raw)
+            f.flush()
+        snippet = raw.replace("\n", " ").strip()
+        if snippet:
+            logger.info("thinking: %s", snippet[:240])
+    except OSError:
+        logger.debug("thinking log write failed", exc_info=True)
+
 
 
 class LLMError(RuntimeError):
@@ -228,6 +250,7 @@ async def stream_chat_live(
                         continue
                     if piece.get("reasoning"):
                         reasoning.append(piece["reasoning"])
+                        _append_thinking_log(piece["reasoning"])
                         yield StreamEvent(kind="thinking", text=piece["reasoning"])
                     if piece.get("content"):
                         content.append(piece["content"])
@@ -277,7 +300,8 @@ async def stream_chat_with_retry(
             yield event
         elif event.kind == "thinking":
             reasoning_parts.append(event.text)
-            yield StreamEvent(kind="status", message="正在思考…")
+            # Pass reasoning through so UI/logs can print the thinking process.
+            yield StreamEvent(kind="thinking", text=event.text or "")
         elif event.kind in {"error", "cancelled"}:
             yield event
             return
@@ -303,7 +327,7 @@ async def stream_chat_with_retry(
                     if retry_event.kind == "text":
                         yield retry_event
                     elif retry_event.kind == "thinking":
-                        yield StreamEvent(kind="status", message="正在思考…")
+                        yield StreamEvent(kind="thinking", text=retry_event.text or "")
                     elif retry_event.kind in {"error", "cancelled"}:
                         yield retry_event
                         return

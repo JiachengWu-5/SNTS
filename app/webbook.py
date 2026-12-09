@@ -15,6 +15,7 @@ import httpx
 
 from app.textutil import count_hanzi
 from app.webstyle import FETCH_TIMEOUT, MAX_BYTES, MAX_REDIRECTS, StyleFetchError, validate_public_http_url
+from app.pixiv_auth import PixivLoginRequiredError, has_saved_session, load_httpx_cookies
 
 BROWSER_HEADERS = {
     "User-Agent": (
@@ -133,10 +134,16 @@ def is_pixiv_url(url: str) -> bool:
 class _AsyncFetcher:
     def __init__(self) -> None:
         self._client: httpx.AsyncClient | None = None
+        self._pixiv_cookies: dict[str, str] = {}
 
     async def __aenter__(self) -> "_AsyncFetcher":
         timeout = httpx.Timeout(connect=8.0, read=FETCH_TIMEOUT, write=8.0, pool=8.0)
-        self._client = httpx.AsyncClient(timeout=timeout, follow_redirects=False, headers=BROWSER_HEADERS)
+        self._pixiv_cookies = load_httpx_cookies() or {}
+        self._client = httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=False,
+            headers=BROWSER_HEADERS,
+        )
         return self
 
     async def __aexit__(self, *args) -> None:
@@ -151,6 +158,8 @@ class _AsyncFetcher:
         headers = {}
         if referer:
             headers["Referer"] = referer
+        if self._pixiv_cookies and "pixiv.net" in (url or "").lower():
+            headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in self._pixiv_cookies.items())
         last_error: Exception | None = None
         for attempt in range(retries + 1):
             current = validate_public_http_url(url if attempt == 0 else current)
@@ -326,7 +335,8 @@ def parse_catalog(html: str, page_url: str) -> list[dict[str, str]]:
 
 
 def clean_pixiv_content(content: str) -> list[str]:
-    text = content or ""
+    raw = content or ""
+    text = raw
     text = re.sub(r"\[\[rb:\s*([^\]]+?)\s*>\s*[^\]]*?\]\]", r"\1", text)
     text = re.sub(r"\[jumpuri:\s*([^\]]+?)\s*>\s*[^\]]*?\]", r"\1", text)
     text = re.sub(r"\[chapter:([^\]]+)\]", r"\1\n\n", text)
@@ -337,7 +347,17 @@ def clean_pixiv_content(content: str) -> list[str]:
         parts = [re.sub(r"\s*\n\s*", "", part).strip() for part in re.split(r"\n\s*\n", text)]
     else:
         parts = [part.strip() for part in text.split("\n")]
-    return [_clean_line(part) for part in parts if _clean_line(part)]
+    paragraphs = [_clean_line(part) for part in parts if _clean_line(part)]
+    if paragraphs:
+        return paragraphs
+    # Salvage: tags/markup stripped everything but raw still had readable text.
+    salvage = re.sub(r"\[\[rb:\s*([^\]]+?)\s*>\s*[^\]]*?\]\]", r"\1", raw)
+    salvage = re.sub(r"\[[^\]\n]{1,120}\]", "", salvage)
+    salvage = salvage.replace("[newpage]", "\n\n")
+    salvage = re.sub(r"\s+", " ", salvage).strip()
+    if salvage:
+        return [_clean_line(salvage)]
+    return []
 
 
 def _pixiv_error(data: dict[str, Any], fallback: str) -> None:
@@ -354,10 +374,28 @@ async def _pixiv_novel(fetcher: _AsyncFetcher, novel_id: str, referer: str | Non
     body = data.get("body") or {}
     if not isinstance(body, dict):
         raise StyleFetchError("没能打开这篇 Pixiv 小说")
-    if body.get("isLoginOnly") and not (body.get("content") or "").strip():
-        raise StyleFetchError("这篇 Pixiv 小说需要登录后才能阅读")
-    paragraphs = clean_pixiv_content(body.get("content") or "")
+    raw_content = body.get("content") or ""
+    if not isinstance(raw_content, str):
+        raw_content = str(raw_content or "")
+    paragraphs = clean_pixiv_content(raw_content)
     if not paragraphs:
+        char_count = 0
+        for key in ("characterCount", "textCount", "wordCount"):
+            try:
+                char_count = max(char_count, int(body.get(key) or 0))
+            except (TypeError, ValueError):
+                pass
+        x_restrict = 0
+        try:
+            x_restrict = int(body.get("xRestrict") or body.get("restrict") or 0)
+        except (TypeError, ValueError):
+            x_restrict = 0
+        login_flag = bool(body.get("isLoginOnly"))
+        empty_raw = not raw_content.strip()
+        # Browser can show the body while unauthenticated ajax returns empty content
+        # without isLoginOnly. Treat gated/empty-but-counted works as login-required.
+        if login_flag or (empty_raw and (char_count > 0 or x_restrict > 0 or not has_saved_session())):
+            raise PixivLoginRequiredError("这篇 Pixiv 小说需要登录后才能阅读", url=page_url)
         raise StyleFetchError("这篇 Pixiv 小说没有可提取的正文")
     series = body.get("seriesNavData") or {}
     series = series if isinstance(series, dict) else {}

@@ -22,6 +22,7 @@ const state = {
   illustrations: [],
   illustSession: false,
   illustSourceExcerpt: "",
+  writingModelId: "",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -197,6 +198,69 @@ function rememberOpen(book, chapterId) {
   saved.book = book;
   if (chapterId) saved.chapters[book] = String(chapterId);
   try { localStorage.setItem(LAST_OPEN_KEY, JSON.stringify(saved)); } catch (err) { /* ignore */ }
+}
+
+function forgetBook(name) {
+  if (!name) return;
+  const saved = loadLastOpen();
+  if (saved.book === name) saved.book = "";
+  if (saved.chapters) delete saved.chapters[name];
+  try { localStorage.setItem(LAST_OPEN_KEY, JSON.stringify(saved)); } catch (err) { /* ignore */ }
+}
+
+function clearOpenBook() {
+  state.book = null;
+  state.bookData = null;
+  state.chapterId = null;
+  state.treeNodeId = null;
+  state.tree = { nodes: [], has_forks: false };
+  state.characters = [];
+  state.characterId = null;
+  if ($("idea-editor")) $("idea-editor").value = "";
+  if ($("outline-editor")) $("outline-editor").value = "";
+  if ($("world-editor")) $("world-editor").value = "";
+  if ($("chapter-editor")) $("chapter-editor").value = "";
+  if ($("chapter-title")) $("chapter-title").textContent = "尚未选择作品";
+  if ($("path-synopsis")) $("path-synopsis").value = "";
+  hideConsistency();
+  renderChapters([]);
+  renderPlotTrees();
+  updateChapterPath();
+  updateCounts();
+}
+
+async function deleteBook(name) {
+  if (!name) return;
+  if (state.generating && state.book && state.book.name === name) {
+    return toast("该书正在生成，请等结束后再删除", true);
+  }
+  const values = await openDialog({
+    title: "删除整本书",
+    lead: `将永久删除「${name}」的整个文件夹，包括思路、大纲、章节、文风和备份。这一步不能从本页撤销。请输入书名以确认。`,
+    ok: "确认删除",
+    danger: true,
+    fields: [
+      { name: "confirm", label: "输入书名以确认删除", placeholder: name },
+    ],
+  });
+  if (!values) return;
+  if (values.confirm !== name) {
+    return toast("书名不一致，未删除", true);
+  }
+  try {
+    const wasOpen = !!(state.book && state.book.name === name);
+    await api(`/api/books/${encodeURIComponent(name)}`, { method: "DELETE" });
+    forgetBook(name);
+    toast(`已删除「${name}」`);
+    if (wasOpen) clearOpenBook();
+    await loadBooks();
+    if (wasOpen) {
+      const first = document.querySelector(".book-list li[data-name]");
+      if (first) await selectBook(first.dataset.name);
+    }
+  } catch (err) {
+    toast(err.message, true);
+  }
 }
 
 let timelinePreview = null;
@@ -382,6 +446,149 @@ function apiErrorMessage(data, status) {
   return (data && data.message) || `请求失败 ${status}`;
 }
 
+function pixivLoginDetail(data) {
+  const detail = data && data.detail;
+  if (detail && typeof detail === "object" && detail.code === "pixiv_login_required") return detail;
+  if (data && data.code === "pixiv_login_required") return data;
+  const message = apiErrorMessage(data || {}, 0) || "";
+  if (message.includes("需要登录后才能阅读")) {
+    return { code: "pixiv_login_required", message, url: (detail && detail.url) || "" };
+  }
+  return null;
+}
+
+function isPixivLoginMessage(message) {
+  return !!(message && String(message).includes("需要登录后才能阅读"));
+}
+
+async function refreshPixivSessionLabel() {
+  const el = $("pixiv-session-label");
+  if (!el) return;
+  try {
+    const data = await api("/api/pixiv/session");
+    el.textContent = data.logged_in ? "已登录 Pixiv" : "未登录 Pixiv";
+  } catch (_err) {
+    el.textContent = "";
+  }
+}
+
+async function fetchPixivJson(path, options = {}, timeoutMs = 8000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(path, { ...options, signal: controller.signal });
+    const data = await response.json().catch(() => ({}));
+    return { response, data };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function openPixivLoginWindow(returnUrl) {
+  // If a session is already valid, skip opening another window.
+  try {
+    const session = await fetchPixivJson("/api/pixiv/session", {}, 6000);
+    if (session.data && session.data.logged_in) return { status: "logged_in", logged_in: true, message: session.data.message || "已登录 Pixiv" };
+  } catch (_err) {}
+  try {
+    const current = await fetchPixivJson("/api/pixiv/login/status", {}, 6000);
+    if (current.data && (current.data.status === "waiting" || current.data.status === "opening" || current.data.status === "logged_in")) {
+      return current.data;
+    }
+  } catch (_err) {}
+  const { response, data } = await fetchPixivJson("/api/pixiv/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url: returnUrl || "" }),
+  }, 15000);
+  if (!response.ok) throw new Error(apiErrorMessage(data, response.status));
+  return data;
+}
+
+async function waitForPixivLogin(statusEl) {
+  const started = Date.now();
+  while (Date.now() - started < 11 * 60 * 1000) {
+    let status = "waiting";
+    let message = "";
+    let loggedIn = false;
+    try {
+      const { data } = await fetchPixivJson("/api/pixiv/login/status", {}, 6000);
+      status = data.status || "idle";
+      message = data.message || "";
+      loggedIn = !!data.logged_in;
+    } catch (_err) {
+      // Status endpoint may briefly hang; fall back to session check.
+      message = "正在确认 Pixiv 登录状态…";
+    }
+    if (!loggedIn) {
+      try {
+        const session = await fetchPixivJson("/api/pixiv/session", {}, 6000);
+        if (session.data && session.data.logged_in) {
+          loggedIn = true;
+          status = "logged_in";
+          message = session.data.message || "Pixiv 登录成功";
+        }
+      } catch (_err) {}
+    }
+    if (statusEl && (message || loggedIn)) {
+      statusEl.textContent = message || (loggedIn ? "Pixiv 登录成功" : "等待 Pixiv 登录…");
+      statusEl.classList.toggle("error", status === "error" || status === "timeout" || status === "closed");
+    }
+    if (loggedIn || status === "logged_in") return { status: "logged_in", logged_in: true, message };
+    if (status === "closed" || status === "timeout" || status === "error") {
+      const err = new Error(message || "Pixiv 登录未完成");
+      err.pixivLoginFailed = true;
+      throw err;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+  }
+  const err = new Error("登录等待超时，请重新打开登录窗口");
+  err.pixivLoginFailed = true;
+  throw err;
+}
+
+async function ensurePixivLoginAndRetry(url, statusEl, retryFn) {
+  if (statusEl) {
+    statusEl.textContent = "需要登录 Pixiv，正在打开登录窗口…";
+    statusEl.classList.remove("error");
+  }
+  // Already logged in from a previous window — continue extract immediately.
+  try {
+    const session = await fetchPixivJson("/api/pixiv/session", {}, 6000);
+    if (session.data && session.data.logged_in) {
+      if (statusEl) {
+        statusEl.textContent = "已登录 Pixiv，正在重新提取…";
+        statusEl.classList.remove("error");
+      }
+      await refreshPixivSessionLabel();
+      await retryFn();
+      return;
+    }
+  } catch (_err) {}
+  toast("请在弹出的 Pixiv 窗口中登录，登录后会自动继续提取");
+  const opened = await openPixivLoginWindow(url);
+  if (statusEl) {
+    statusEl.textContent = (opened && opened.message) || "请在弹出的 Pixiv 官方页面登录…";
+    statusEl.classList.remove("error");
+  }
+  if (opened && (opened.status === "logged_in" || opened.logged_in)) {
+    await refreshPixivSessionLabel();
+    if (statusEl) {
+      statusEl.textContent = "登录成功，正在重新提取…";
+      statusEl.classList.remove("error");
+    }
+    await retryFn();
+    return;
+  }
+  await waitForPixivLogin(statusEl);
+  await refreshPixivSessionLabel();
+  if (statusEl) {
+    statusEl.textContent = "登录成功，正在重新提取…";
+    statusEl.classList.remove("error");
+  }
+  await retryFn();
+}
+
 function setIllustStatus(message, isError) {
   const el = $("illust-status");
   if (!el) return;
@@ -558,15 +765,80 @@ async function refreshHealth() {
     const ok = data.llm && data.llm.ok;
     box.classList.toggle("ok", ok || !!(session && session.illustration_session && session.comfyui));
     box.classList.toggle("bad", !(ok || (session && session.illustration_session && session.comfyui)));
+    const modelLabel = (session && (session.writing_model_label || session.writing_model_id)) || "";
     if (session && session.illustration_session) {
       box.querySelector(".health-text").textContent = "出图中，写作模型已暂时卸下";
+    } else if (ok) {
+      box.querySelector(".health-text").textContent = modelLabel ? `写作模型已连接（${modelLabel}）` : "写作模型已连接";
     } else {
-      box.querySelector(".health-text").textContent = ok ? "写作模型已连接" : `写作模型未连接：${(data.llm && data.llm.detail) || "未知错误"}`;
+      box.querySelector(".health-text").textContent = `写作模型未连接：${(data.llm && data.llm.detail) || "未知错误"}`;
+    }
+    if ($("param-writing-model") && session && (session.loaded_writing_model_id || session.writing_model_id)) {
+      const want = session.loaded_writing_model_id || session.writing_model_id;
+      if (want && $("param-writing-model").value !== want) {
+        $("param-writing-model").value = want;
+      }
+      if (want) state.writingModelId = want;
     }
   } catch (err) {
     box.classList.remove("ok");
     box.classList.add("bad");
     box.querySelector(".health-text").textContent = "无法连接本机服务";
+  }
+}
+
+async function loadWritingModels() {
+  const sel = $("param-writing-model");
+  if (!sel) return;
+  const data = await api("/api/models/writing");
+  const current = data.loaded_id || data.selected_id || "";
+  sel.innerHTML = "";
+  (data.models || []).forEach((item) => {
+    const opt = document.createElement("option");
+    opt.value = item.id;
+    opt.textContent = item.available ? item.label : `${item.label}（文件未找到）`;
+    opt.disabled = !item.available;
+    sel.appendChild(opt);
+  });
+  if (current && Array.from(sel.options).some((opt) => opt.value === current)) {
+    sel.value = current;
+  }
+  state.writingModelId = sel.value;
+}
+
+async function onWritingModelChange() {
+  const sel = $("param-writing-model");
+  if (!sel) return;
+  const id = sel.value;
+  if (!id || id === state.writingModelId) return;
+  if (state.generating) {
+    sel.value = state.writingModelId || "";
+    return toast("正在生成，请等结束后再切换写作模型", true);
+  }
+  const label = (sel.options[sel.selectedIndex] && sel.options[sel.selectedIndex].textContent) || id;
+  const ok = await openDialog({
+    title: "切换写作模型",
+    lead: `将卸载当前 GPU 上的写作模型，加载「${label}」。大约需要一两分钟。同一张卡上的训练也会被挤占。`,
+    ok: "开始加载",
+  });
+  if (!ok) {
+    sel.value = state.writingModelId || "";
+    return;
+  }
+  setGenerating(true, `正在加载 ${label}…`);
+  try {
+    const result = await api("/api/models/writing", {
+      method: "POST",
+      body: JSON.stringify({ id, llm_url: $("param-url").value.trim() }),
+    });
+    state.writingModelId = id;
+    toast(result.swapped === false ? `${label} 已在运行` : `${label} 已加载`);
+    await refreshHealth();
+  } catch (err) {
+    sel.value = state.writingModelId || "";
+    toast(err.message, true);
+  } finally {
+    setGenerating(false);
   }
 }
 
@@ -582,8 +854,22 @@ async function loadBooks(selectName) {
     const li = document.createElement("li");
     li.dataset.name = book.name;
     if (book.name === (selectName || (state.book && state.book.name))) li.classList.add("active");
-    li.innerHTML = `<span class="name"></span><span class="meta">${book.chapter_count} 章 · 大纲 ${book.outline_hanzi} 字</span>`;
-    li.querySelector(".name").textContent = book.name;
+    const info = document.createElement("div");
+    info.className = "book-info";
+    info.innerHTML = `<span class="name"></span><span class="meta">${book.chapter_count} 章 · 大纲 ${book.outline_hanzi} 字</span>`;
+    info.querySelector(".name").textContent = book.name;
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "btn small ghost book-delete";
+    del.textContent = "删除";
+    del.title = `删除「${book.name}」`;
+    del.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      deleteBook(book.name);
+    });
+    li.appendChild(info);
+    li.appendChild(del);
     li.addEventListener("click", () => selectBook(book.name));
     list.appendChild(li);
   });
@@ -1722,6 +2008,7 @@ function applyActionLocks() {
   if ($("btn-illust-passage")) $("btn-illust-passage").disabled = !!state.generating;
   if ($("btn-illust-chapter")) $("btn-illust-chapter").disabled = !!state.generating;
   if ($("btn-illust-generate")) $("btn-illust-generate").disabled = !!state.generating;
+  if ($("param-writing-model")) $("param-writing-model").disabled = writingLocked;
   if ($("btn-illust-finish")) $("btn-illust-finish").disabled = !state.illustSession || !!state.generating;
   const hint = $("illust-session-hint");
   if (hint) hint.classList.toggle("hidden", !state.illustSession);
@@ -1781,7 +2068,7 @@ async function runGeneration(url, body, targetEditor, afterDone, options = {}) {
           "outline-until": "正在一键写完大纲…",
           "chapters-until": "正在一键写完正文…",
           world: "正在起草世界观…",
-          consistency: "正在检查一致性…",
+          consistency: "正在审查重复、逻辑与文风…",
           synopsis: "正在更新本章摘要…",
         })[p.kind] || options.label || "正在生成正文…";
         renderProgress();
@@ -1791,6 +2078,23 @@ async function runGeneration(url, body, targetEditor, afterDone, options = {}) {
         const message = p.message || "正在生成…";
         state.progress.label = message;
         if (message.includes("思考")) state.progress.thinking = true;
+        renderProgress();
+      },
+      thinking: (p) => {
+        const chunk = p.text || "";
+        if (!state.progress) return;
+        state.progress.thinking = true;
+        state.progress.label = "正在思考…";
+        state.progress.thinkingText = (state.progress.thinkingText || "") + chunk;
+        if (state.progress.thinkingText.length > 12000) {
+          state.progress.thinkingText = state.progress.thinkingText.slice(-12000);
+        }
+        const box = $("thinking-log");
+        if (box) {
+          box.textContent = state.progress.thinkingText;
+          box.classList.remove("hidden");
+          box.scrollTop = box.scrollHeight;
+        }
         renderProgress();
       },
       text: (p) => {
@@ -2880,7 +3184,7 @@ async function checkConsistency() {
   if (!state.book) return toast("请先选择或新建一本书", true);
   if (!state.chapterId) return toast("请先选择要检查的章节", true);
   const current = $("chapter-editor").value.trim();
-  if (!current) return toast("请先写下或生成本章正文，再检查一致性", true);
+  if (!current) return toast("请先写下或生成本章正文，再审查", true);
   await flushSaves();
   await saveWorldNow();
   hideConsistency();
@@ -2896,7 +3200,7 @@ async function checkConsistency() {
     },
     null,
     async (p) => { result = p; },
-    { targetChars: 800, label: "正在检查一致性…" }
+    { targetChars: 800, label: "正在审查重复、逻辑与文风…" }
   );
   if (result) renderConsistency(result);
 }
@@ -2909,12 +3213,12 @@ function renderConsistency(data) {
   panel.classList.remove("hidden");
   panel.innerHTML = "";
   const title = document.createElement("h3");
-  title.textContent = (conflicts.length || patches.length) ? "一致性检查" : "未发现明显冲突";
+  title.textContent = (conflicts.length || patches.length) ? "正文审查" : "未发现明显的重复、逻辑或文风问题";
   panel.appendChild(title);
   if (conflicts.length) {
     const lead = document.createElement("p");
     lead.className = "hint";
-    lead.textContent = `发现 ${conflicts.length} 处可能冲突。不会自动改正文。`;
+    lead.textContent = `发现 ${conflicts.length} 处问题（重复、逻辑或文风）。不会自动改正文。`;
     panel.appendChild(lead);
     const list = document.createElement("ol");
     conflicts.forEach((item) => {
@@ -3523,6 +3827,8 @@ function bind() {
     });
   });
 
+  if ($("param-writing-model")) $("param-writing-model").addEventListener("change", onWritingModelChange);
+
   ["param-temp", "param-chars", "param-thinking", "param-url"].forEach((id) => {
     $(id).addEventListener("input", () => {
       $("param-temp-val").textContent = Number($("param-temp").value).toFixed(2);
@@ -3577,7 +3883,7 @@ function bind() {
   });
 
 
-  async function fetchChapterStyle(url, force = false) {
+  async function fetchChapterStyle(url, force = false, allowLogin = true) {
     const response = await fetch(`/api/books/${encodeURIComponent(state.book.name)}/styles/from-url`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -3595,10 +3901,21 @@ function bind() {
         $("style-status").classList.remove("error");
         return;
       }
-      await fetchChapterStyle(url, true);
+      await fetchChapterStyle(url, true, allowLogin);
       return;
     }
-    if (!response.ok) throw new Error(apiErrorMessage(data, response.status));
+    const loginDetail = pixivLoginDetail(data);
+    if (!response.ok && loginDetail && allowLogin) {
+      await ensurePixivLoginAndRetry(loginDetail.url || url, $("style-status"), async () => {
+        await fetchChapterStyle(url, force, false);
+      });
+      return;
+    }
+    if (!response.ok) {
+      const err = new Error(apiErrorMessage(data, response.status));
+      if (loginDetail) err.pixivLoginRequired = true;
+      throw err;
+    }
     $("style-url").value = "";
     if (data.id) state.selected.add(data.id);
     $("style-status").textContent = `已提取本章：${data.name}（${data.hanzi || 0} 字）`;
@@ -3607,7 +3924,7 @@ function bind() {
     scheduleSave("settings", saveSettings, 200);
   }
 
-  async function fetchBookStyle(url, force = false) {
+  async function fetchBookStyle(url, force = false, allowLogin = true) {
     const response = await fetch(`/api/books/${encodeURIComponent(state.book.name)}/styles/from-book-url`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -3615,6 +3932,7 @@ function bind() {
     });
     let finished = false;
     let existed = null;
+    let loginNeeded = null;
     await readSSE(response, {
       status: (payload) => {
         $("style-status").textContent = payload.message || "正在抓取全本…";
@@ -3625,6 +3943,10 @@ function bind() {
       },
       error: (payload) => {
         finished = true;
+        if (payload && (payload.code === "pixiv_login_required" || isPixivLoginMessage(payload.message))) {
+          loginNeeded = payload;
+          return;
+        }
         $("style-status").textContent = payload.message || "抓取全本失败";
         $("style-status").classList.add("error");
         toast(payload.message || "抓取全本失败", true);
@@ -3638,6 +3960,18 @@ function bind() {
         $("style-url").value = "";
       },
     });
+    if (loginNeeded && allowLogin) {
+      await ensurePixivLoginAndRetry(loginNeeded.url || url, $("style-status"), async () => {
+        await fetchBookStyle(url, force, false);
+      });
+      return;
+    }
+    if (loginNeeded) {
+      $("style-status").textContent = loginNeeded.message || "这篇 Pixiv 小说需要登录后才能阅读";
+      $("style-status").classList.add("error");
+      toast(loginNeeded.message || "这篇 Pixiv 小说需要登录后才能阅读", true);
+      return;
+    }
     if (existed) {
       const ok = window.confirm(existed.message || `文风样本「${existed.name}」已存在，要覆盖吗？`);
       if (!ok) {
@@ -3646,7 +3980,7 @@ function bind() {
         return;
       }
       $("style-status").textContent = "正在覆盖已有全本…";
-      await fetchBookStyle(url, true);
+      await fetchBookStyle(url, true, allowLogin);
       return;
     }
     if (finished) {
@@ -3701,6 +4035,31 @@ function bind() {
     });
   }
 
+
+  const btnPixivLogin = $("btn-pixiv-login");
+  if (btnPixivLogin) {
+    btnPixivLogin.addEventListener("click", async () => {
+      const url = (($("style-url") && $("style-url").value) || "").trim();
+      btnPixivLogin.disabled = true;
+      try {
+        $("style-status").textContent = "正在打开 Pixiv 登录窗口…";
+        $("style-status").classList.remove("error");
+        await openPixivLoginWindow(url);
+        await waitForPixivLogin($("style-status"));
+        await refreshPixivSessionLabel();
+        $("style-status").textContent = "Pixiv 登录成功，可重新提取";
+        $("style-status").classList.remove("error");
+        toast("Pixiv 登录成功");
+      } catch (err) {
+        $("style-status").textContent = err.message || "Pixiv 登录未完成";
+        $("style-status").classList.add("error");
+      } finally {
+        btnPixivLogin.disabled = false;
+      }
+    });
+    refreshPixivSessionLabel();
+  }
+
   $("btn-add-chapter").addEventListener("click", async () => {
     if (!state.book) return toast("请先选择作品", true);
     try {
@@ -3736,6 +4095,7 @@ async function boot() {
     });
     ro.observe($("outline-tree"));
   }
+  try { await loadWritingModels(); } catch (err) { /* picker fills on next health refresh */ }
   await refreshHealth();
   setInterval(refreshHealth, 15000);
   try {

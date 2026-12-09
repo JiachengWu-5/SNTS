@@ -33,6 +33,13 @@ from app.llm import check_health
 from app.style import StyleExistsError, StyleSafetyError
 from app import webbook
 from app.webstyle import StyleFetchError
+from app.pixiv_auth import (
+    PixivLoginRequiredError,
+    check_session_online,
+    clear_saved_session,
+    get_login_state,
+    start_login_window,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 logger = logging.getLogger("novel_writer")
@@ -68,6 +75,10 @@ class StylePasteIn(BaseModel):
 class StyleFromUrlIn(BaseModel):
     url: str
     force: bool = False
+
+
+class PixivLoginIn(BaseModel):
+    url: str = ""
 
 
 class AddChapterIn(BaseModel):
@@ -130,7 +141,7 @@ class ConfirmPatchesIn(BaseModel):
 
 
 class ConsistencyIn(BaseModel):
-    chapter: str
+    chapter: str | None = None
     text: str | None = None
     temperature: float | None = None
     enable_thinking: bool | None = True
@@ -177,6 +188,11 @@ class IllustrateGenerateIn(BaseModel):
 
 
 class IllustrateFinishIn(BaseModel):
+    llm_url: str | None = None
+
+
+class WritingModelIn(BaseModel):
+    id: str
     llm_url: str | None = None
 
 
@@ -233,6 +249,9 @@ class JobManager:
     def is_busy(self) -> bool:
         return self._cancel is not None
 
+    def is_book_busy(self, book: str) -> bool:
+        return self.is_busy() and bool(book) and self._book == book
+
     @property
     def current(self) -> str | None:
         return self._job_id
@@ -246,8 +265,24 @@ def _book_exc(exc: Exception) -> HTTPException:
         return HTTPException(status_code=400, detail=str(exc))
     if isinstance(exc, StyleExistsError):
         return HTTPException(status_code=409, detail={"code": "exists", "name": exc.name, "message": str(exc)})
+    if isinstance(exc, PixivLoginRequiredError):
+        return HTTPException(
+            status_code=401,
+            detail={
+                "code": "pixiv_login_required",
+                "message": str(exc) or "这篇 Pixiv 小说需要登录后才能阅读",
+                "url": getattr(exc, "url", "") or "",
+            },
+        )
     if isinstance(exc, (StyleSafetyError, StyleFetchError)):
-        return HTTPException(status_code=400, detail=str(exc))
+        # Also recognize plain login message raised as StyleFetchError.
+        message = str(exc)
+        if "需要登录后才能阅读" in message:
+            return HTTPException(
+                status_code=401,
+                detail={"code": "pixiv_login_required", "message": message, "url": ""},
+            )
+        return HTTPException(status_code=400, detail=message)
     raise exc
 
 
@@ -273,6 +308,16 @@ def api_list_books():
 def api_create_book(body: CreateBookIn):
     try:
         return books.create_book(body.name)
+    except books.BookError as exc:
+        raise _book_exc(exc)
+
+
+@app.delete("/api/books/{name}")
+def api_delete_book(name: str):
+    try:
+        if jobs.is_book_busy(name):
+            raise HTTPException(status_code=400, detail="该书正在生成，请等结束后再删除")
+        return books.delete_book(name)
     except books.BookError as exc:
         raise _book_exc(exc)
 
@@ -675,7 +720,7 @@ async def api_style_from_url(name: str, body: StyleFromUrlIn):
     try:
         books.ensure_book(name)
         return await style.save_style_from_url(name, body.url, force=body.force)
-    except (books.BookError, StyleSafetyError, StyleFetchError, StyleExistsError) as exc:
+    except (books.BookError, StyleSafetyError, StyleFetchError, StyleExistsError, PixivLoginRequiredError) as exc:
         raise _book_exc(exc)
 
 
@@ -728,13 +773,49 @@ async def api_style_from_book_url(name: str, body: StyleFromUrlIn):
                 yield _sse("done", saved)
         except StyleExistsError as exc:
             yield _sse("exists", {"name": exc.name, "message": str(exc)})
+        except PixivLoginRequiredError as exc:
+            yield _sse(
+                "error",
+                {
+                    "code": "pixiv_login_required",
+                    "message": str(exc) or "这篇 Pixiv 小说需要登录后才能阅读",
+                    "url": getattr(exc, "url", "") or body.url,
+                },
+            )
         except (books.BookError, StyleSafetyError, StyleFetchError) as exc:
-            yield _sse("error", {"message": str(exc)})
+            message = str(exc)
+            payload = {"message": message}
+            if "需要登录后才能阅读" in message:
+                payload["code"] = "pixiv_login_required"
+                payload["url"] = body.url
+            yield _sse("error", payload)
         except Exception:
             logger.exception("whole-book style fetch failed")
             yield _sse("error", {"message": "抓取全本时出错，请稍后重试"})
 
     return StreamingResponse(events(), media_type="text/event-stream", headers=_sse_headers())
+
+
+@app.get("/api/pixiv/session")
+async def api_pixiv_session():
+    return await check_session_online()
+
+
+@app.get("/api/pixiv/login/status")
+def api_pixiv_login_status():
+    return get_login_state()
+
+
+@app.post("/api/pixiv/login")
+def api_pixiv_login(body: PixivLoginIn | None = None):
+    url = (body.url if body else "") or ""
+    return start_login_window(url)
+
+
+@app.post("/api/pixiv/logout")
+def api_pixiv_logout():
+    clear_saved_session()
+    return {"ok": True, "logged_in": False, "message": "已清除本机 Pixiv 登录会话"}
 
 
 @app.post("/api/books/{name}/styles/upload")
@@ -914,14 +995,15 @@ async def api_generate_world(name: str, body: WorldGenerateIn):
 
 @app.post("/api/books/{name}/generate/consistency")
 async def api_check_consistency(name: str, body: ConsistencyIn):
-    job_id, cancel = await jobs.start(book=name, chapter=body.chapter)
+    chapter = (body.chapter or "").strip() or None
+    job_id, cancel = await jobs.start(book=name, chapter=chapter)
 
     async def events():
         try:
-            yield _sse("meta", {"job_id": job_id, "kind": "consistency", "chapter": body.chapter})
+            yield _sse("meta", {"job_id": job_id, "kind": "consistency", "chapter": chapter})
             async for event in check_consistency(
                 name,
-                body.chapter,
+                chapter,
                 chapter_text=body.text,
                 temperature=body.temperature,
                 enable_thinking=body.enable_thinking,
@@ -1048,7 +1130,8 @@ def _event_to_sse(event) -> str:
     if event.kind == "text":
         return _sse("text", {"text": event.text})
     if event.kind == "thinking":
-        return _sse("status", {"message": "正在思考…"})
+        text = (event.text or "").strip()
+        return _sse("thinking", {"text": text, "message": "正在思考…"})
     if event.kind == "status":
         payload = {"message": event.message}
         payload.update(event.extra or {})
@@ -1083,6 +1166,37 @@ async def api_models_status(llm_url: str | None = None):
     status["writing_busy"] = jobs.is_busy()
     status["ok"] = True
     return status
+
+
+@app.get("/api/models/writing")
+def api_list_writing_models(llm_url: str | None = None):
+    from app import modelswap
+
+    status = modelswap.session_status(llm_url or DEFAULT_LLM_URL)
+    return {
+        "ok": True,
+        "models": modelswap.writing_models(),
+        "selected_id": status.get("writing_model_id"),
+        "loaded_id": status.get("loaded_writing_model_id"),
+        "label": status.get("writing_model_label"),
+        "writing_model": status.get("writing_model"),
+        "writing_busy": jobs.is_busy(),
+    }
+
+
+@app.post("/api/models/writing")
+async def api_swap_writing_model(body: WritingModelIn):
+    from app import modelswap
+
+    if jobs.is_busy():
+        raise HTTPException(status_code=400, detail="正在生成，请等结束后再切换写作模型")
+    if modelswap.state.session_active:
+        raise HTTPException(status_code=400, detail="正在出图，请先结束出图再切换写作模型")
+    try:
+        status = await modelswap.swap_writing_model(body.id, body.llm_url or DEFAULT_LLM_URL)
+        return {"ok": True, **status}
+    except books.BookError as exc:
+        raise _book_exc(exc)
 
 
 @app.get("/api/books/{name}/export/pdf")

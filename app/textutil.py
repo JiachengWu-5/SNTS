@@ -59,3 +59,19 @@ def find_illustration_ids(text: str | None) -> list[str]:
 def count_visible_hanzi(text: str | None) -> int:
     return count_hanzi(strip_illustration_markers(text))
 
+
+MD_BOLD_RE = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
+MD_HR_RE = re.compile(r"(?m)^[ \t]*-{3,}[ \t]*$")
+MD_LIST_RE = re.compile(r"(?m)^[ \t]*[-*+][ \t]+")
+
+
+def strip_markdown_emphasis(text: str | None) -> str:
+    """Remove Markdown bold, horizontal rules, and list dashes from novel prose."""
+    if not text:
+        return ""
+    cleaned = MD_BOLD_RE.sub(r"\1", text)
+    cleaned = cleaned.replace("**", "")
+    cleaned = MD_HR_RE.sub("", cleaned)
+    cleaned = MD_LIST_RE.sub("", cleaned)
+    return cleaned
+

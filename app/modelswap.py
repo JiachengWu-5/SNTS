@@ -1,9 +1,8 @@
 """Swap the GPU-resident writing model and ComfyUI Qwen Image Edit 2511, then generate.
 
-The writing web service stays up; only llama-server / ComfyUI are started or stopped.
+These helpers are meant to run later on the author's Windows PC. The writing
+web service stays up; only llama-server / ComfyUI are started or stopped.
 Callers must not invoke start/stop during ordinary unit tests without mocks.
-Paths to llama-server, the GGUF model, and log files come from environment
-variables (see README); this module does not hard-code a personal machine path.
 """
 
 from __future__ import annotations
@@ -15,7 +14,6 @@ import os
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -37,6 +35,9 @@ from app.config import (
 )
 
 logger = logging.getLogger("novel_writer.modelswap")
+
+DEFAULT_LLAMA_32K = Path(r"C:\Users\root\Desktop\restart_llama_32k.py")
+DEFAULT_LLAMA_64K = Path(r"C:\Users\root\Desktop\restart_llama_64k.py")
 
 DEFAULT_NEGATIVE = "模糊，低质量，水印，变形，文字乱码"
 DEFAULT_STEPS = 25
@@ -164,12 +165,20 @@ def session_status(llm_url: str | None = None) -> dict:
     # from the still-running image service.
     if comfy and not writing:
         state.session_active = True
+    selected = selected_writing_model_id()
+    try:
+        label = resolve_writing_model(selected)["label"]
+    except BookError:
+        label = selected
     return {
         "writing_model": writing,
         "comfyui": comfy,
         "illustration_session": bool(state.session_active),
         "book": state.book,
         "progress": dict(state.progress),
+        "writing_model_id": selected,
+        "writing_model_label": label,
+        "loaded_writing_model_id": loaded_writing_model_id(llm_url) if writing else None,
     }
 
 
@@ -180,9 +189,13 @@ def resolve_llama_restart_script() -> Path:
         if not path.exists():
             raise BookError(f"未找到写作模型启动脚本：{path}")
         return path
+    if DEFAULT_LLAMA_32K.exists():
+        return DEFAULT_LLAMA_32K
+    if DEFAULT_LLAMA_64K.exists():
+        return DEFAULT_LLAMA_64K
     raise BookError(
-        "未找到写作模型启动脚本。请设置环境变量 NOVEL_WRITER_LLAMA_RESTART，"
-        "指向本机用于拉起 llama-server 的脚本。"
+        "未找到写作模型启动脚本。请设置 NOVEL_WRITER_LLAMA_RESTART，"
+        "或把 restart_llama_32k.py 放到桌面。"
     )
 
 
@@ -330,24 +343,146 @@ async def stop_llama_server(llm_url: str | None = None) -> bool:
     raise BookError("未能卸载写作模型，请稍后重试")
 
 
+APP_ROOT = Path(__file__).resolve().parent.parent
+WRITING_MODEL_STATE_PATH = APP_ROOT / "data" / "writing_model.json"
+DEFAULT_WRITING_MODEL_ID = "qwen3"
+WRITING_MODELS = (
+    {
+        "id": "qwen3",
+        "label": "Qwen3.8 27B",
+        "path": r"C:\LLM\Qwen3.8-27B-GGUF\Qwen3.8-27B-UD-Q5_K_M.gguf",
+    },
+    {
+        "id": "qwen4",
+        "label": "Qwen4 35B-A3B",
+        "path": r"C:\LLM\Qwen4-35B-A3B-GGUF\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+    },
+    {
+        "id": "glm",
+        "label": "GLM-4.7-Flash",
+        "path": r"C:\LLM\GLM-4.7-Flash-GGUF\GLM-4.7-Flash-UD-Q4_K_XL.gguf",
+    },
+)
+
+
+def writing_model_specs() -> tuple[dict[str, str], ...]:
+    return WRITING_MODELS
+
+
+def resolve_writing_model(model_id: str | None = None) -> dict[str, str]:
+    wanted = (model_id or selected_writing_model_id() or DEFAULT_WRITING_MODEL_ID).strip()
+    for spec in WRITING_MODELS:
+        if spec["id"] == wanted:
+            return dict(spec)
+    raise BookError(f"未知的写作模型：{wanted}")
+
+
+def writing_models() -> list[dict[str, Any]]:
+    items = []
+    for spec in WRITING_MODELS:
+        path = Path(spec["path"])
+        items.append({
+            "id": spec["id"],
+            "label": spec["label"],
+            "path": str(path),
+            "available": path.exists(),
+        })
+    return items
+
+
+def selected_writing_model_id() -> str:
+    try:
+        raw = json.loads(WRITING_MODEL_STATE_PATH.read_text(encoding="utf-8"))
+        value = str((raw or {}).get("id") or "").strip()
+        if value and any(spec["id"] == value for spec in WRITING_MODELS):
+            return value
+    except (OSError, json.JSONDecodeError):
+        pass
+    env = (os.environ.get("NOVEL_WRITER_WRITING_MODEL") or "").strip()
+    if env and any(spec["id"] == env for spec in WRITING_MODELS):
+        return env
+    return DEFAULT_WRITING_MODEL_ID
+
+
+def save_selected_writing_model(model_id: str) -> None:
+    spec = resolve_writing_model(model_id)
+    WRITING_MODEL_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    WRITING_MODEL_STATE_PATH.write_text(
+        json.dumps({"id": spec["id"]}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def model_id_from_command_line(command: str | None) -> str | None:
+    text = command or ""
+    if not text:
+        return None
+    lowered = text.replace("/", "\\").lower()
+    for spec in WRITING_MODELS:
+        needle = Path(spec["path"]).name.lower()
+        if needle and needle in lowered:
+            return spec["id"]
+    return None
+
+
+def process_command_line(pid: int) -> str:
+    if pid <= 0:
+        return ""
+    if sys.platform.startswith("win"):
+        try:
+            completed = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            return (completed.stdout or "").strip()
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+    try:
+        completed = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "args="],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+        return (completed.stdout or "").strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def loaded_writing_model_id(llm_url: str | None = None) -> str | None:
+    if not llama_is_up(llm_url):
+        return None
+    host, port = llama_host_port(llm_url)
+    pid = pid_on_port(host, port)
+    if not pid:
+        return None
+    return model_id_from_command_line(process_command_line(pid))
+
+
 def llama_exe_path() -> Path:
-    raw = (os.environ.get("NOVEL_WRITER_LLAMA_EXE") or "").strip()
-    if not raw:
-        raise BookError(
-            "未设置写作模型程序路径。请设置环境变量 NOVEL_WRITER_LLAMA_EXE，"
-            "指向本机的 llama-server 可执行文件。"
-        )
-    return Path(raw)
+    override = (os.environ.get("NOVEL_WRITER_LLAMA_EXE") or "").strip()
+    if override:
+        return Path(override)
+    newer = Path(r"C:\LLM\llama.cpp-b12977\llama-server.exe")
+    if newer.exists():
+        return newer
+    return Path(r"C:\LLM\llama.cpp\llama-server.exe")
 
 
-def llama_model_path() -> Path:
-    raw = (os.environ.get("NOVEL_WRITER_LLAMA_MODEL") or "").strip()
-    if not raw:
-        raise BookError(
-            "未设置写作模型文件路径。请设置环境变量 NOVEL_WRITER_LLAMA_MODEL，"
-            "指向本机的 GGUF 模型文件。"
-        )
-    return Path(raw)
+def llama_model_path(model_id: str | None = None) -> Path:
+    override = (os.environ.get("NOVEL_WRITER_LLAMA_MODEL") or "").strip()
+    if override and not model_id:
+        return Path(override)
+    return Path(resolve_writing_model(model_id)["path"])
 
 
 def llama_context_tokens() -> int:
@@ -359,30 +494,12 @@ def llama_context_tokens() -> int:
     return value if value > 0 else 65536
 
 
-def modelswap_log_dir() -> Path:
-    override = (os.environ.get("NOVEL_WRITER_LOG_DIR") or "").strip()
-    if override:
-        return Path(override)
-    return Path(tempfile.gettempdir()) / "shanydoc"
-
-
-def start_llama_server(llm_url: str | None = None) -> subprocess.Popen | None:
-    """Start llama-server directly via NOVEL_WRITER_LLAMA_EXE and NOVEL_WRITER_LLAMA_MODEL.
-
-    Do not use a helper script that also restarts the writing web service, which
-    can drop the configured article root.
-    """
-    if llama_is_up(llm_url):
-        return None
+def llama_server_args(llm_url: str | None = None, model_id: str | None = None) -> list[str]:
     exe = llama_exe_path()
-    model = llama_model_path()
-    if not exe.exists():
-        raise BookError(f"未找到写作模型程序：{exe}")
-    if not model.exists():
-        raise BookError(f"未找到写作模型文件：{model}")
+    model = llama_model_path(model_id)
     host, port = llama_host_port(llm_url)
     ctx = llama_context_tokens()
-    args = [
+    return [
         str(exe),
         "-m",
         str(model),
@@ -398,8 +515,23 @@ def start_llama_server(llm_url: str | None = None) -> subprocess.Popen | None:
         str(port),
         "--jinja",
     ]
+
+
+def start_llama_server(llm_url: str | None = None, model_id: str | None = None) -> subprocess.Popen | None:
+    """Start llama-server.exe directly. Do not run Desktop restart_llama_*.py
+    (those scripts also restart the writing service and can drop article root)."""
+    if llama_is_up(llm_url):
+        return None
+    exe = llama_exe_path()
+    model = llama_model_path(model_id)
+    if not exe.exists():
+        raise BookError(f"未找到写作模型程序：{exe}")
+    if not model.exists():
+        raise BookError(f"未找到写作模型文件：{model}")
+    args = llama_server_args(llm_url, model_id)
+    ctx = llama_context_tokens()
     logger.info("starting writing model: %s", " ".join(args))
-    log_dir = modelswap_log_dir()
+    log_dir = Path(r"C:\Users\root\Desktop")
     try:
         log_dir.mkdir(parents=True, exist_ok=True)
         out_f = open(log_dir / "llama_server.log", "a", encoding="utf-8")
@@ -437,9 +569,7 @@ def start_comfyui() -> subprocess.Popen:
     cmd = [python, str(main_py), "--listen", host, "--port", str(port)]
     logger.info("starting ComfyUI: %s (cwd=%s)", " ".join(cmd), root)
     try:
-        log_dir = modelswap_log_dir()
-        log_dir.mkdir(parents=True, exist_ok=True)
-        log_path = log_dir / "comfyui_illust.log"
+        log_path = Path(r"C:\Users\root\Desktop\comfyui_illust.log")
         log_f = open(log_path, "a", encoding="utf-8")
         log_f.write("\n--- start ComfyUI ---\n")
         log_f.flush()
@@ -579,6 +709,32 @@ async def finish_session(llm_url: str | None = None) -> dict:
     state.book = None
     set_progress("idle", "写作模型已重新加载", percent=100)
     return session_status(llm_url)
+
+
+async def swap_writing_model(model_id: str, llm_url: str | None = None) -> dict:
+    """Unload the current llama-server (if any) and load the chosen writing GGUF."""
+    spec = resolve_writing_model(model_id)
+    model_path = Path(spec["path"])
+    if not model_path.exists():
+        raise BookError(f"未找到写作模型文件：{model_path}")
+    if state.session_active or comfy_is_up():
+        raise BookError("出图服务占用显卡，请先结束出图再切换写作模型")
+    save_selected_writing_model(spec["id"])
+    loaded = loaded_writing_model_id(llm_url)
+    if llama_is_up(llm_url) and loaded == spec["id"]:
+        set_progress("idle", f"{spec['label']} 已在运行", percent=100)
+        status = session_status(llm_url)
+        status["swapped"] = False
+        return status
+    set_progress("restoring", f"正在加载 {spec['label']}…", percent=6)
+    if llama_is_up(llm_url):
+        await stop_llama_server(llm_url)
+    start_llama_server(llm_url, model_id=spec["id"])
+    await wait_llama(llm_url, timeout=300.0)
+    set_progress("idle", f"{spec['label']} 已就绪", percent=100)
+    status = session_status(llm_url)
+    status["swapped"] = True
+    return status
 
 
 async def restore_writing_model(llm_url: str | None = None) -> dict:

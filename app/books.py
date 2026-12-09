@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from datetime import datetime
 from pathlib import Path
 
@@ -117,6 +118,22 @@ def create_book(name: str) -> dict:
     _write_text(path / WORLD_FILE, "")
     save_settings(name, dict(DEFAULT_SETTINGS))
     return get_book(name)
+
+
+def delete_book(name: str) -> dict:
+    """Remove the whole book folder. Does not touch other books or the article root."""
+    path = book_dir(name)
+    if not path.exists() or not path.is_dir():
+        raise BookError("作品不存在")
+    base = _root().resolve()
+    resolved = path.resolve()
+    if resolved == base or base not in resolved.parents:
+        raise BookError("书名不合法")
+    try:
+        shutil.rmtree(resolved)
+    except OSError as exc:
+        raise BookError(f"无法删除作品：{exc}") from exc
+    return {"ok": True, "name": name}
 
 
 def ensure_book(name: str) -> Path:

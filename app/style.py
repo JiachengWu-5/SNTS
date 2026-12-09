@@ -298,7 +298,8 @@ def _style_filename_from_title(folder: Path, title: str, host: str) -> str:
 
 async def save_style_from_url(book_name: str, url: str, force: bool = False) -> dict:
     """Fetch a public webpage and save it as a shared template style sample named after the book."""
-    from app.webbook import extract_one, safe_book_name, to_simplified, should_simplify
+    from app.pixiv_auth import PixivLoginRequiredError
+    from app.webbook import extract_one, is_pixiv_url, safe_book_name, to_simplified, should_simplify
     from app.webstyle import StyleFetchError, fetch_and_extract
 
     title = ""
@@ -311,7 +312,13 @@ async def save_style_from_url(book_name: str, url: str, force: bool = False) -> 
         library_name = record.get("book_name") or ""
         final_url = record.get("url") or url
         source = "reader"
-    except StyleFetchError:
+    except PixivLoginRequiredError:
+        raise
+    except StyleFetchError as exc:
+        # Pixiv pages are JS apps; generic HTML fallback hides the real reason
+        # (login required / empty body) behind "没能从该网页提取到足够的正文".
+        if is_pixiv_url(url) or "Pixiv" in str(exc):
+            raise
         final_url, text = await fetch_and_extract(url)
         text = to_simplified(text, should_simplify(None)).strip()
         if text:

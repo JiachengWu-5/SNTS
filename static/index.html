@@ -74,6 +74,10 @@
           <button type="button" class="btn" id="btn-fetch-chapter">提取本章</button>
           <button type="button" class="btn" id="btn-fetch-book">提取全本</button>
         </div>
+        <div class="row" style="margin-top:6px;">
+          <button type="button" class="btn ghost" id="btn-pixiv-login">登录 Pixiv</button>
+          <span class="hint" id="pixiv-session-label" style="margin-left:8px;"></span>
+        </div>
         <p class="status" id="style-status"></p>
         </div>
       </section>
@@ -97,6 +101,10 @@
           <input type="checkbox" id="param-thinking" />
           <span>先思考再写正文（会为正文单独留出字数）</span>
         </label>
+        <label class="field">写作模型
+          <select id="param-writing-model"></select>
+        </label>
+        <p class="hint">换一个会卸载当前模型并重新加载，大约一两分钟。三种都走同一套思路、大纲和写作约定。</p>
         <label class="field">写作模型地址
           <input type="text" id="param-url" value="http://127.0.0.1:8080" spellcheck="false" />
         </label>
@@ -274,7 +282,7 @@
             <button type="button" class="btn" id="btn-expand-chapter">扩写本章</button>
             <button type="button" class="btn" id="btn-save-chapter">保存本章</button>
             <button type="button" class="btn" id="btn-export-pdf">导出全书 PDF</button>
-            <button type="button" class="btn" id="btn-check-consistency">检查一致性</button>
+            <button type="button" class="btn" id="btn-check-consistency">审查正文</button>
             <button type="button" class="btn" id="btn-restore-saved-chapter">恢复已保存的本章</button>
             <button type="button" class="btn" id="btn-delete-chapter">删除本章正文</button>
           </div>
@@ -330,6 +338,7 @@
           <button type="button" class="btn danger" id="btn-stop">停止</button>
         </div>
         <p id="progress-text">准备生成…</p>
+        <pre id="thinking-log" class="thinking-log hidden" aria-label="思考过程"></pre>
       </div>
     </section>
 

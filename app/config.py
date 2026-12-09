@@ -19,6 +19,16 @@ def template_dir() -> Path:
         return Path(override)
     return article_root() / "template"
 
+def pixiv_session_dir() -> Path:
+    """Local-only Playwright profile + cookie store for Pixiv style extraction."""
+    override = os.environ.get("NOVEL_WRITER_PIXIV_SESSION_DIR")
+    if override:
+        return Path(override)
+    # Keep under the app install (not Article), and gitignore data/.
+    return Path(__file__).resolve().parent.parent / "data" / "pixiv_session"
+
+
+
 
 HOST = os.environ.get("NOVEL_WRITER_HOST", "127.0.0.1")
 PORT = int(os.environ.get("NOVEL_WRITER_PORT", "8765"))
@@ -55,15 +65,14 @@ DEFAULT_SETTINGS = {
 }
 
 
-# Illustration / model-swap. The writing web service stays up; only llama-server / ComfyUI are started or stopped.
+# Illustration / model-swap (used on the authoring PC; the writing service stays up).
 DEFAULT_COMFY_URL = os.environ.get("NOVEL_WRITER_COMFY_URL", "http://127.0.0.1:8188")
 DEFAULT_COMFY_ROOT = os.environ.get("NOVEL_WRITER_COMFY_ROOT", r"D:\ComfyUI")
 DEFAULT_COMFY_WORKFLOW = os.environ.get("NOVEL_WRITER_COMFY_WORKFLOW", "")
 DEFAULT_LLAMA_RESTART = os.environ.get("NOVEL_WRITER_LLAMA_RESTART", "")
 DEFAULT_COMFY_PYTHON = os.environ.get("NOVEL_WRITER_COMFY_PYTHON", "")
 
-# Optional Qwen Image 2.1 filenames, used if you point a custom workflow at that family.
-# The built-in default illustration workflow is Qwen Image Edit 2511 (see app/modelswap.py).
+# Default Qwen Image 2.1 text-to-image filenames on the authoring PC.
 QWEN21_UNET = os.environ.get("NOVEL_WRITER_QWEN_UNET", "qwen_image_2.1_int8_convrot.safetensors")
 QWEN21_CLIP = os.environ.get("NOVEL_WRITER_QWEN_CLIP", "qwen3vl_8b_int8_convrot.safetensors")
 QWEN21_VAE = os.environ.get("NOVEL_WRITER_QWEN_VAE", "qwen_image_2.1_vae_bf16.safetensors")

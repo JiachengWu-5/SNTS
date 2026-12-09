@@ -39,6 +39,10 @@ logs/
 *.log
 _demo*.log
 _run_*.py
+_tmp_*.py
+*.bak
+*.bak-*
+backup-before-*/
 
 # IDE / OS
 .idea/

@@ -1,8 +1,14 @@
 from app.generate import (
+    expand_original_coverage,
     extract_continue_addition,
+    is_duplicate_addition,
     merge_continue_text,
+    resolve_auto_continue_dedupe,
     should_auto_continue,
+    should_reject_auto_dedupe,
+    should_stop_after_dedupe,
 )
+from app.textutil import count_hanzi
 
 
 def test_should_auto_continue_respects_15_percent_window():
@@ -77,3 +83,62 @@ def test_merge_does_not_replace_chapter_with_rewrite():
     assert merged.strip().startswith("原有正文从这里开始")
     # Must not be a replacement that drops the original middle/end.
     assert "并且已经写了不少内容" in merged
+
+
+def test_unique_continue_addition_is_not_a_duplicate():
+    before = "清晨他把铁门关上，走廊里只剩下滴水声。" * 60
+    addition = "水面下第三盏灯忽然亮起，机关改成了双向齿轮。" * 60
+    overlap = expand_original_coverage(addition, before)
+    assert overlap < 0.3
+    assert is_duplicate_addition(before, addition) is False
+
+
+def test_repeated_continue_addition_is_a_duplicate():
+    before = "他把杯子放下，没有再说话。" * 80
+    addition = "他把杯子放下，没有再说话。" * 40
+    assert is_duplicate_addition(before, addition) is True
+
+
+def test_false_dedupe_of_unique_continuation_keeps_continued_text():
+    before = "清晨他把铁门关上，走廊里只剩下滴水声。" * 60
+    addition = "水面下第三盏灯忽然亮起，机关改成了双向齿轮。" * 60
+    continued = before + addition
+    deduped = before
+    assert should_reject_auto_dedupe(before, continued, deduped) is True
+    assert resolve_auto_continue_dedupe(before, continued, deduped) == continued
+    kept = count_hanzi(resolve_auto_continue_dedupe(before, continued, deduped))
+    assert should_stop_after_dedupe(count_hanzi(before), count_hanzi(addition), kept) is False
+
+
+def test_true_duplicate_continuation_may_be_removed():
+    before = "他把杯子放下，没有再说话。" * 80
+    addition = "他把杯子放下，没有再说话。" * 40
+    continued = before + addition
+    deduped = before + "\n"
+    assert should_reject_auto_dedupe(before, continued, deduped) is False
+    assert resolve_auto_continue_dedupe(before, continued, deduped) == deduped
+
+
+def test_clearly_shorter_unique_dedupe_keeps_continued_text():
+    before = "甲乙丙丁戊己庚辛。" * 80
+    addition = "子丑寅卯辰巳午未。" * 80
+    continued = before + addition
+    deduped = before
+    assert count_hanzi(deduped) < int(count_hanzi(continued) * 0.85)
+    assert should_reject_auto_dedupe(before, continued, deduped) is True
+    assert resolve_auto_continue_dedupe(before, continued, deduped) == continued
+
+
+def test_kept_unique_addition_is_not_rejected():
+    before = "甲乙丙丁戊己庚辛。" * 50
+    addition = "子丑寅卯辰巳午未。" * 50
+    continued = before + addition
+    deduped = ("甲乙丙丁戊己庚辛。" * 48) + addition
+    assert is_duplicate_addition(before, addition) is False
+    assert should_reject_auto_dedupe(before, continued, deduped) is False
+    assert resolve_auto_continue_dedupe(before, continued, deduped) == deduped
+
+
+def test_should_stop_after_dedupe_only_when_new_text_is_gone():
+    assert should_stop_after_dedupe(8000, 2000, 8050) is True
+    assert should_stop_after_dedupe(8000, 2000, 10000) is False

@@ -10,7 +10,14 @@ from difflib import SequenceMatcher
 from app import books, history, longform, style
 from app.config import CONTEXT_TOKENS, PROMPT_SAFETY_MARGIN, THINKING_RESERVE_TOKENS
 from app.llm import ChatResult, LLMError, StreamEvent, available_output_tokens, plan_max_tokens, stream_chat_with_retry
-from app.textutil import HANZI_RE, count_hanzi, count_visible_hanzi, estimate_tokens, strip_illustration_markers
+from app.textutil import (
+    HANZI_RE,
+    count_hanzi,
+    count_visible_hanzi,
+    estimate_tokens,
+    strip_illustration_markers,
+    strip_markdown_emphasis,
+)
 
 logger = logging.getLogger("novel_writer.generate")
 
@@ -20,11 +27,24 @@ def chapter_text_for_llm(text: str | None) -> str:
     return strip_illustration_markers(text or "").strip()
 
 
+def save_generated_chapter(book_name: str, chapter_id: str, text: str) -> str:
+    """Save generated prose without Markdown bold markers. Does not rewrite wording."""
+    cleaned = strip_markdown_emphasis(text or "")
+    if cleaned and not cleaned.endswith("\n"):
+        cleaned += "\n"
+    books.write_chapter(book_name, chapter_id, cleaned)
+    return cleaned
+
+
 SYSTEM_RULES = (
     "你是一名中文长篇小说作者助手。"
     "所有出场人物必须是原创的成年角色，年龄一律在 18 岁或以上。"
     "不得描写、暗示或模仿任何未成年人（未满 18 岁）或校园未成年的色情内容。"
     "不要输出思考过程或解释性前言，只输出用户要求的文稿。"
+    "小说正文必须是通顺中文：禁止中英文夹杂，禁止在中文句子里插入英文单词或英文短句。"
+    "颜色、身体部位、动作、器物、声音和界面提示一律写成中文，不要写 black、legs、usually、erection 这类词。"
+    "小说正文不要使用 Markdown 标记：不要 **加粗**、# 标题、反引号，也不要用行首短横线写列表；拟声和强调直接写汉字。"
+    "不要把「写作约定」里的列表符号抄进正文。"
 )
 
 
@@ -149,6 +169,46 @@ def should_stop_after_dedupe(before_hanzi: int, added: int, after_hanzi: int) ->
     return kept_added < threshold
 
 
+AUTO_CONTINUE_DEDUPE_KEEP_RATIO = 0.85
+AUTO_CONTINUE_DEDUPE_ADDITION_KEEP = 0.5
+AUTO_CONTINUE_DEDUPE_DUP_OVERLAP = 0.5
+
+
+def is_duplicate_addition(
+    before: str,
+    addition: str,
+    min_overlap: float = AUTO_CONTINUE_DEDUPE_DUP_OVERLAP,
+) -> bool:
+    """True when the newly continued text is largely already present in the previous draft."""
+    if not (addition or "").strip():
+        return True
+    if count_hanzi(addition) <= 0:
+        return True
+    return expand_original_coverage(addition, before) >= min_overlap
+
+
+def should_reject_auto_dedupe(before: str, continued: str, deduped: str) -> bool:
+    """True when the auto-continue dedupe pass deleted unique new text or clearly shortened the chapter."""
+    continued_h = count_hanzi(continued)
+    deduped_h = count_hanzi(deduped)
+    clearly_shorter = continued_h > 0 and deduped_h < int(continued_h * AUTO_CONTINUE_DEDUPE_KEEP_RATIO)
+    addition = extract_continue_addition(before, continued)
+    if not (addition or "").strip():
+        return clearly_shorter
+    if is_duplicate_addition(before, addition):
+        return False
+    if expand_original_coverage(addition, deduped or "") < AUTO_CONTINUE_DEDUPE_ADDITION_KEEP:
+        return True
+    return clearly_shorter
+
+
+def resolve_auto_continue_dedupe(before: str, continued: str, deduped: str) -> str:
+    """Keep the post-continue draft when the dedupe pass is a false deletion."""
+    if should_reject_auto_dedupe(before, continued, deduped):
+        return continued if (continued or "").strip() else (deduped or "")
+    return deduped if (deduped or "").strip() else (continued or "")
+
+
 async def _auto_continue_dedupe_repeats(
     *,
     book_name: str,
@@ -262,7 +322,25 @@ def merge_continue_text(current: str, generated: str) -> str:
     return current + "\n\n" + addition + "\n"
 
 
-def continue_prompt_pieces(chapter_num: int, target_chars: int, current: str, repeat_section: str) -> tuple[str, str, str]:
+def convention_requirement_line(conventions: str | None, number: int = 7) -> str:
+    """Hard-rule reminder. Empty when this book has no 写作约定."""
+    if not (conventions or "").strip():
+        return ""
+    return (
+        f"{number}. 「写作约定」是硬规则，必须逐条落实到正文，不得当成可忽略的摘要。"
+        "正文只用中文，禁止中英夹杂；口球不能出声、盲片不能看见、耳塞不能听见；拘束具写具体且符合人体；"
+        "双人连缚数量相同、互相联动，解开一人则另一人刺激加倍；"
+        "至少有一处相连锚点且该处最后解开；按约定写调教、控制高潮、性描写与高潮特写。\n"
+    )
+
+
+def continue_prompt_pieces(
+    chapter_num: int,
+    target_chars: int,
+    current: str,
+    repeat_section: str,
+    conventions: str = "",
+) -> tuple[str, str, str]:
     needed_chars = continue_needed_chars(current, target_chars)
     task = (
         f"请从「本章已写正文」的结尾处接着往下写「第{chapter_num}章」，不要重写、复述或改写已经存在的段落，也不要再输出本章标题或从头起笔。"
@@ -274,6 +352,8 @@ def continue_prompt_pieces(chapter_num: int, target_chars: int, current: str, re
         "3. 文风样本只供参考语气、句式和节奏。禁止使用样本中的人物、情节、设定或原句，更不得用样本故事替换本章大纲。\n"
         "4. 所有人物年龄 18 岁或以上。不得出现未成年人（未满 18 岁）的色情描写。\n"
         "5. 只输出尚未写过的新段落。第一句必须紧接上文最后一句。禁止输出本章标题，禁止从开头重写或复述已有正文。不要写作说明、字数统计或思考过程。\n"
+        "6. 正文用小说笔法，不要 Markdown 标记（不要 **加粗**、# 标题、反引号、行首短横线列表）。不要把「写作约定」里的列表符号抄进正文。\n"
+        f"{convention_requirement_line(conventions)}"
     )
     closing = (
         f"\n请现在从已有正文的结尾处继续写第{chapter_num}章，不要重复已写内容，也不要重写开头。情节仍以这段「本章大纲」为准。\n"
@@ -332,6 +412,34 @@ def _clip_previous_block(previous: str, max_chars: int) -> str:
     return "【上一章已写正文（结尾摘录，须承接）】\n……\n" + previous[-max_chars:].lstrip() + "\n\n"
 
 
+def split_idea_conventions(idea_text: str | None) -> tuple[str, str]:
+    """Split 写作约定 from the rest of 思路. Conventions stay intact."""
+    text = (idea_text or "").strip()
+    if not text:
+        return "", ""
+    match = re.search(
+        r"(^写作约定[：:].*?)(?=^(?:要求|章节)[：:]|\Z)",
+        text,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    if not match:
+        return "", text
+    conventions = match.group(1).strip()
+    rest = (text[: match.start()] + text[match.end() :]).strip()
+    return conventions, rest
+
+
+def clip_idea_for_prompt(idea_text: str | None, rest_limit: int = 800) -> str:
+    """Keep 写作约定 in full; only clip the remaining 思路."""
+    conventions, rest = split_idea_conventions(idea_text)
+    if rest and estimate_tokens(rest) >= 1200:
+        rest = rest[:rest_limit].rstrip() + "\n……\n"
+    elif rest and estimate_tokens((idea_text or "")) >= 1200 and not conventions:
+        rest = rest[:rest_limit].rstrip() + "\n……\n"
+    parts = [part for part in (conventions, rest) if part]
+    return "\n\n".join(parts)
+
+
 def _chapter_user_prompt(
     *,
     task: str,
@@ -344,10 +452,17 @@ def _chapter_user_prompt(
     excerpts: list[dict],
     closing: str,
     longform: str = "",
+    conventions: str = "",
 ) -> str:
+    convention_block = (
+        f"【必须遵守的写作约定（高于文风样本，必须落实到正文）】\n{conventions}\n\n"
+        if (conventions or "").strip()
+        else ""
+    )
     user = (
         f"{task}\n"
         f"要求：\n{requirements}\n"
+        f"{convention_block}"
         f"【本章大纲（必须落实，不可偏离）】\n{current_section}\n\n"
         f"【全书结构（只供前后对照，不要把其他章写成本章）】\n{compact_outline or '（无）'}\n\n"
         f"【思路摘要】\n{idea_for_prompt or '（无）'}\n\n"
@@ -376,6 +491,7 @@ def fit_continue_prompt(
     requirements: str = "",
     closing: str = "",
     longform: str = "",
+    conventions: str = "",
 ) -> tuple[list[dict], int, bool, str]:
     """Shrink a continue prompt until the remaining chapter length has a real output budget."""
     needed_chars = continue_needed_chars(current, target_chars)
@@ -414,6 +530,7 @@ def fit_continue_prompt(
             excerpts=styles,
             closing=closing,
             longform=lf,
+            conventions=conventions,
         )
         messages = [
             {"role": "system", "content": SYSTEM_RULES},
@@ -515,6 +632,13 @@ def join_chapter_chunks(chunks: list[str]) -> str:
 
 def revise_needed_tokens(current: str) -> int:
     return max(int(count_hanzi(current) * 2.2) + 256, 512)
+
+
+def revise_use_thinking(enable_thinking: bool, room: int, needed: int) -> bool:
+    """Keep thinking on for revise unless it would starve the rewritten body."""
+    if not enable_thinking or room <= 0:
+        return False
+    return room - THINKING_RESERVE_TOKENS >= max(int(needed * 0.5), 512)
 
 
 def revise_should_chunk(prompt_text: str, current: str) -> bool:
@@ -958,6 +1082,8 @@ async def generate_chapter(
             books.write_chapter(book_name, cid, (incoming + "\n") if incoming else "")
 
     idea_text = books.read_idea(book_name).strip()
+    conventions, _idea_rest = split_idea_conventions(idea_text)
+    idea_for_prompt = clip_idea_for_prompt(idea_text)
     if outline is not None:
         outline_text = outline.strip()
         if outline_text:
@@ -1028,6 +1154,7 @@ async def generate_chapter(
             "4. 文风样本只供参考语气、句式和节奏。禁止使用样本中的人物、情节、设定或原句，更不得用样本故事替换本章大纲。\n"
             "5. 所有人物年龄 18 岁或以上。不得出现未成年人（未满 18 岁）的色情描写。\n"
             "6. 只输出修改后的完整本章正文（可含本章标题），不要写作说明、字数统计或思考过程。\n"
+            f"{convention_requirement_line(conventions)}"
         )
         closing = (
             f"\n请现在输出修改后的第{chapter_num}章完整正文。再次确认：以当前正文为底稿，只按改进意见修改，情节仍以这段「本章大纲」为准。\n"
@@ -1062,6 +1189,8 @@ async def generate_chapter(
             "3. 文风样本只供参考语气、句式和节奏。禁止使用样本中的人物、情节、设定或原句，更不得用样本故事替换本章大纲。\n"
             "4. 所有人物年龄 18 岁或以上。不得出现未成年人（未满 18 岁）的色情描写。\n"
             "5. 只输出本章正文（可含本章标题），不要写作说明、字数统计或思考过程。\n"
+            "6. 正文用小说笔法，不要 Markdown 标记（不要 **加粗**、# 标题、反引号、行首短横线列表）。不要把「写作约定」里的列表符号抄进正文。\n"
+            f"{convention_requirement_line(conventions)}"
         )
         closing = (
             f"\n请现在从已有正文的结尾处继续写第{chapter_num}章，不要重复已写内容，也不要重写开头。情节仍以这段「本章大纲」为准。\n"
@@ -1081,15 +1210,15 @@ async def generate_chapter(
             "3. 文风样本只供参考语气、句式和节奏。禁止使用样本中的人物、情节、设定或原句，更不得用样本故事替换本章大纲。\n"
             "4. 所有人物年龄 18 岁或以上。不得出现未成年人（未满 18 岁）的色情描写。\n"
             "5. 只输出本章正文（可含本章标题），不要写作说明、字数统计或思考过程。\n"
+            "6. 正文用小说笔法，不要 Markdown 标记（不要 **加粗**、# 标题、反引号、行首短横线列表）。不要把「写作约定」里的列表符号抄进正文。\n"
+            f"{convention_requirement_line(conventions)}"
         )
         closing = (
-            f"\n请现在撰写第{chapter_num}章正文。再次确认：情节必须以这段「本章大纲」为准。\n"
+            f"\n请现在撰写第{chapter_num}章正文。再次确认：情节必须以这段「本章大纲」为准。写作约定是硬规则。正文只用中文，不要中英夹杂。\n"
             f"{repeat_section}\n"
             if repeat_section
             else ""
         )
-
-    idea_for_prompt = idea_text if estimate_tokens(idea_text) < 1200 else idea_text[:800] + "\n……\n"
 
     user = _chapter_user_prompt(
         task=task,
@@ -1097,6 +1226,7 @@ async def generate_chapter(
         current_section=current_section,
         compact_outline=compact_outline or "",
         idea_for_prompt=idea_for_prompt,
+        conventions=conventions,
         previous=previous,
         current_block=current_block,
         excerpts=excerpts,
@@ -1157,7 +1287,7 @@ async def generate_chapter(
     use_thinking = enable_thinking
     if mode == "continue" and current:
         task, requirements, closing = continue_prompt_pieces(
-            chapter_num, target_chars, current, repeat_section
+            chapter_num, target_chars, current, repeat_section, conventions
         )
         messages, max_tokens, use_thinking, status_message = fit_continue_prompt(
             current=current,
@@ -1173,6 +1303,7 @@ async def generate_chapter(
             requirements=requirements,
             closing=closing,
             longform=longform_block,
+            conventions=conventions,
         )
         if max_tokens < CONTINUE_MIN_PLANNED_TOKENS:
             yield StreamEvent(
@@ -1224,7 +1355,7 @@ async def generate_chapter(
                 message=f"本章已有 {already} 字，目标 {target_chars} 字，尚未写够，正在从结尾自动续写…",
             )
             task, requirements, closing = continue_prompt_pieces(
-                chapter_num, target_chars, chapter_text, repeat_section
+                chapter_num, target_chars, chapter_text, repeat_section, conventions
             )
             messages, max_tokens, use_thinking, status_message = fit_continue_prompt(
                 current=chapter_text,
@@ -1240,6 +1371,7 @@ async def generate_chapter(
                 requirements=requirements,
                 closing=closing,
                 longform=longform_block,
+                conventions=conventions,
             )
             if max_tokens < CONTINUE_MIN_PLANNED_TOKENS:
                 yield StreamEvent(
@@ -1262,6 +1394,7 @@ async def generate_chapter(
             )
 
         before_hanzi = count_hanzi(chapter_text)
+        before_stored = chapter_stored
         done_event = None
         async for event in stream_chat_with_retry(
             messages,
@@ -1284,7 +1417,7 @@ async def generate_chapter(
                         books.backup_chapter(book_name, cid)
                     did_backup = True
                 history.record_chapter_change(book_name, cid, current_raw if mode == "generate" else chapter_stored, text, mode if mode in {"generate", "continue"} else "generate")
-                books.write_chapter(book_name, cid, text)
+                text = save_generated_chapter(book_name, cid, text)
                 chapter_stored = text
                 chapter_text = chapter_text_for_llm(text)
                 event.text = text
@@ -1315,6 +1448,7 @@ async def generate_chapter(
         final_event = done_event
         added = count_hanzi(chapter_text) - before_hanzi
         if auto_round > 0 and added > 0:
+            continued_stored = chapter_stored
             dedupe_done = None
             async for event in _auto_continue_dedupe_repeats(
                 book_name=book_name,
@@ -1340,16 +1474,26 @@ async def generate_chapter(
                 else:
                     yield event
             if dedupe_done:
-                chapter_stored = dedupe_done.text
-                chapter_text = chapter_text_for_llm(chapter_stored)
-                final_event = dedupe_done
-                if should_stop_after_dedupe(before_hanzi, added, count_hanzi(chapter_text)):
+                if should_reject_auto_dedupe(before_stored, continued_stored, dedupe_done.text):
+                    kept = continued_stored if continued_stored.endswith("\n") else continued_stored + "\n"
+                    books.write_chapter(book_name, cid, kept)
+                    chapter_stored = kept
+                    chapter_text = chapter_text_for_llm(chapter_stored)
                     yield StreamEvent(
                         kind="status",
-                        message="补字后的重复片段已去掉，几乎没有留下新内容，本章不再为凑字数继续补。",
+                        message="去重结果明显变短或误删了新写内容，已保留补字后的原稿，继续往目标字数补。",
                     )
-                    yield final_event
-                    return
+                else:
+                    chapter_stored = dedupe_done.text
+                    chapter_text = chapter_text_for_llm(chapter_stored)
+                    final_event = dedupe_done
+                    if should_stop_after_dedupe(before_hanzi, added, count_hanzi(chapter_text)):
+                        yield StreamEvent(
+                            kind="status",
+                            message="补字后的重复片段已去掉，几乎没有留下新内容，本章不再为凑字数继续补。",
+                        )
+                        yield final_event
+                        return
         if not should_auto_continue(chapter_text, target_chars):
             yield final_event
             return
@@ -1409,9 +1553,9 @@ async def _revise_with_budget(
     if not revise_should_chunk(prompt, current):
         room = available_output_tokens(prompt)
         needed = revise_needed_tokens(current)
-        use_thinking = bool(enable_thinking and room >= needed + THINKING_RESERVE_TOKENS)
+        use_thinking = revise_use_thinking(enable_thinking, room, needed)
         if enable_thinking and not use_thinking:
-            yield StreamEvent(kind="status", message="为给修改后的正文留足字数，本次按现有正文分配额度，直接输出修改稿")
+            yield StreamEvent(kind="status", message="上下文只够写下修改稿，本次先不思考，直接输出修改稿")
         max_tokens = plan_max_tokens(prompt, target_chars=target_chars, enable_thinking=use_thinking)
         logger.info(
             "revise one-shot book=%s chapter=%s hanzi=%s room=%s max_tokens=%s thinking=%s",
@@ -1464,12 +1608,15 @@ async def _revise_with_budget(
         chunk_prompt = system_and_user(chunk_messages)
         room = available_output_tokens(chunk_prompt)
         needed = revise_needed_tokens(chunk)
-        use_thinking = bool(enable_thinking and room >= needed + THINKING_RESERVE_TOKENS)
+        use_thinking = revise_use_thinking(enable_thinking, room, needed)
         max_tokens = plan_max_tokens(chunk_prompt, target_chars=chunk_target, enable_thinking=use_thinking)
         if max_tokens < 512:
             yield StreamEvent(kind="error", message="上下文仍然不够修改本段，请缩短文风样本或关掉部分参考后再试")
             return
-        yield StreamEvent(kind="status", message=f"正在按现有正文分配额度，修改第 {index}/{len(chunks)} 段…")
+        chunk_status = f"正在按现有正文分配额度，修改第 {index}/{len(chunks)} 段…"
+        if enable_thinking and not use_thinking:
+            chunk_status += "（本段先不思考，把额度留给修改稿）"
+        yield StreamEvent(kind="status", message=chunk_status)
         logger.info(
             "revise chunk book=%s chapter=%s %s/%s hanzi=%s room=%s max_tokens=%s thinking=%s",
             book_name, cid, index, len(chunks), count_hanzi(chunk), room, max_tokens, use_thinking,
@@ -1488,7 +1635,7 @@ async def _revise_with_budget(
             if event.kind == "text":
                 collected.append(event.text)
                 yield event
-            elif event.kind == "status":
+            elif event.kind in {"status", "thinking"}:
                 yield event
             elif event.kind == "cancelled":
                 cancelled = True
@@ -1518,7 +1665,7 @@ async def _revise_with_budget(
         return
     books.backup_chapter(book_name, cid)
     history.record_chapter_change(book_name, cid, current, text, "revise")
-    books.write_chapter(book_name, cid, text)
+    text = save_generated_chapter(book_name, cid, text)
     done = StreamEvent(kind="done", result=ChatResult(content=text), text=text)
     done.extra = _revise_done_extra(cid, current, text)
     if done.extra.get("short_warning"):
@@ -1814,8 +1961,7 @@ async def _expand_with_budget(
             did_backup = True
         if not result.endswith("\n"):
             result = result + "\n"
-        best = result
-        books.write_chapter(book_name, cid, best)
+        best = save_generated_chapter(book_name, cid, result)
         logger.info(
             "expand accepted book=%s chapter=%s round=%s hanzi=%s target=%s cover=%.2f",
             book_name, cid, rnd, count_hanzi(best), user_target, expand_original_coverage(original, best),
@@ -1920,7 +2066,7 @@ async def _finish_revise(
         text = text + "\n"
         books.backup_chapter(book_name, cid)
         history.record_chapter_change(book_name, cid, current, text, "revise")
-        books.write_chapter(book_name, cid, text)
+        text = save_generated_chapter(book_name, cid, text)
         event.text = text
         event.extra = _revise_done_extra(cid, current, text, min_ratio=min_ratio)
         if short_template and event.extra.get("short_warning"):
@@ -2114,21 +2260,24 @@ async def generate_next_outline_chapter(
     ):
         if event.kind == "done" and event.result and event.result.content.strip():
             generated = event.result.content.strip()
-            section = longform.isolate_new_outline_section(generated, existing)
+            # Re-read disk so front-matter edits made during generation are kept (true append).
+            live = (books.read_outline(book_name) or "").strip()
+            base = live if live else (existing or "")
+            section = longform.isolate_new_outline_section(generated, base)
             if not section.strip():
                 yield StreamEvent(kind="error", message="未能写出独立的下一章大纲，已保留原大纲")
                 return
             if allow_ending_marker and longform.outline_section_is_ending(section):
                 section = longform.ensure_ending_marker(section)
-            if existing.strip():
+            if base.strip():
                 books.backup_outline(book_name)
-            merged = longform.append_outline_section(existing, section)
+            merged = longform.append_outline_section(base, section)
             # If the model omitted the required heading, prefix it.
-            if existing.strip() and not books.CHAPTER_HEADING_RE.search(section):
+            if base.strip() and not books.CHAPTER_HEADING_RE.search(section):
                 section = f"{heading} 待拟标题\n\n{section.strip()}\n"
-                merged = longform.append_outline_section(existing, section)
+                merged = longform.append_outline_section(base, section)
             final_outline = merged if merged.endswith("\n") else merged + "\n"
-            history.record_outline_change(book_name, existing, final_outline, "outline_next")
+            history.record_outline_change(book_name, base, final_outline, "outline_next")
             books.write_outline(book_name, final_outline)
             settings["selected_styles"] = ids
             books.save_settings(book_name, settings)
@@ -2980,9 +3129,85 @@ async def generate_character_cards(
         yield event
 
 
+REVIEW_DUP_MIN_HANZI = 40
+REVIEW_DUP_MIN_RATIO = 0.85
+REVIEW_DUP_MAX_HITS = 80
+REVIEW_DUP_PROMPT_NOTES = 12
+
+
+def split_review_paragraphs(text: str) -> list[str]:
+    """Paragraphs long enough to compare. Does not edit the source."""
+    parts = []
+    for block in re.split(r"\n\s*\n", chapter_text_for_llm(text) or ""):
+        para = " ".join(block.split())
+        if count_hanzi(para) >= REVIEW_DUP_MIN_HANZI:
+            parts.append(para)
+    return parts
+
+
+def paragraph_similarity(left: str, right: str) -> float:
+    a = _hanzi_seq(left)
+    b = _hanzi_seq(right)
+    if not a or not b:
+        return 0.0
+    if min(len(a), len(b)) < REVIEW_DUP_MIN_HANZI:
+        return 0.0
+    return SequenceMatcher(None, a, b, autojunk=False).ratio()
+
+
+def find_duplicate_paragraphs(
+    chapters: list[tuple[str, str]],
+    *,
+    min_hanzi: int = REVIEW_DUP_MIN_HANZI,
+    min_ratio: float = REVIEW_DUP_MIN_RATIO,
+    max_hits: int = REVIEW_DUP_MAX_HITS,
+) -> list[dict]:
+    """List repeated or near-copied paragraphs. Never deletes or rewrites prose."""
+    paras: list[tuple[str, int, str]] = []
+    for cid, text in chapters:
+        for index, para in enumerate(split_review_paragraphs(text), 1):
+            if count_hanzi(para) >= min_hanzi:
+                paras.append((str(cid), index, para))
+    hits: list[dict] = []
+    for i, (cid_a, ia, pa) in enumerate(paras):
+        for cid_b, ib, pb in paras[i + 1 :]:
+            ratio = paragraph_similarity(pa, pb)
+            if ratio < min_ratio:
+                continue
+            preview = pa[:40]
+            percent = int(ratio * 100)
+            if cid_a == cid_b:
+                text = f"【重复】第{cid_a}章第{ia}段与第{ib}段重合约 {percent}%：{preview}"
+            else:
+                text = (
+                    f"【重复】第{cid_a}章第{ia}段与第{cid_b}章第{ib}段"
+                    f"重合约 {percent}%：{preview}"
+                )
+            hits.append(
+                {
+                    "text": text,
+                    "related_character": "",
+                    "chapter": cid_a,
+                    "other_chapter": "" if cid_a == cid_b else cid_b,
+                    "kind": "duplicate",
+                }
+            )
+            if max_hits > 0 and len(hits) >= max_hits:
+                return hits
+    return hits
+
+
+def chapters_to_check(book_name: str, chapter_id: str | None) -> list[str]:
+    """Chapter files to review. Omitting chapter_id means every chapter that already has body."""
+    raw = "" if chapter_id is None else str(chapter_id).strip()
+    if raw:
+        return [books.validate_chapter_id(raw)]
+    return [item["id"] for item in books.list_chapters(book_name) if item.get("hanzi")]
+
+
 async def check_consistency(
     book_name: str,
-    chapter_id: str,
+    chapter_id: str | None = None,
     *,
     chapter_text: str | None = None,
     temperature: float | None = None,
@@ -2990,73 +3215,169 @@ async def check_consistency(
     llm_url: str | None = None,
     cancel_event=None,
 ) -> AsyncIterator[StreamEvent]:
-    """Compare this chapter with worldview and character cards. Never edits prose or cards."""
+    """Review duplicates, plot logic, and style. Never edits prose or cards."""
     books.ensure_book(book_name)
     settings = books.load_settings(book_name)
-    cid = books.validate_chapter_id(chapter_id)
-    if chapter_text is not None:
-        current = chapter_text_for_llm(chapter_text)
-    else:
-        try:
-            current = chapter_text_for_llm(books.read_chapter(book_name, cid)["text"])
-        except BookError:
-            current = ""
-    if not current:
-        yield StreamEvent(kind="error", message="请先写下或生成本章正文，再检查一致性")
+    try:
+        ids = chapters_to_check(book_name, chapter_id)
+    except books.BookError as exc:
+        yield StreamEvent(kind="error", message=str(exc))
+        return
+    explicit = bool((chapter_id or "").strip())
+    if not ids:
+        yield StreamEvent(kind="error", message="请先写下或生成本章正文，再检查")
         return
     from app import characters as character_store
+    from app.tree import outline_section_for_chapter
 
-    known = character_store.list_characters(book_name, cid, inclusive=False)
-    world_text = longform.world_prompt_text(book_name)
-    char_text = longform.character_prompt_text(book_name, cid, inclusive=False)
-    if not world_text and not char_text:
-        yield StreamEvent(kind="error", message="还没有世界观或人物卡，请先写设定再检查一致性")
-        return
     temperature = settings["temperature"] if temperature is None else temperature
     enable_thinking = settings["enable_thinking"] if enable_thinking is None else enable_thinking
     llm_url = llm_url or settings["llm_url"]
-    user = (
-        "请对照「世界观」和「人物卡」，检查「本章正文」是否出现与设定不符的地方。\n"
-        "要求：\n"
-        "1. 只列出明确的冲突或前后不一致，不要写赞美、摘要或修改后的正文。\n"
-        "2. 不要擅自改正文，也不要直接改人物卡或世界观。\n"
-        "3. 若本章写出了人物状态的新变化，可在 proposed_patches 里建议补丁，等作者确认后再写入。\n"
-        "4. 若没有冲突，conflicts 与 proposed_patches 都输出空数组。\n"
-        "5. 只输出一个 JSON 对象，不要 Markdown 前言。格式如下：\n"
-        '{"conflicts":[{"text":"冲突说明","related_character":"人名或空字符串"}],'
-        '"proposed_patches":[{"character_id":"c1","character_name":"人名","chapter_id":"'
-        + cid
-        + '","text":"建议写入的状态变化"}]}\n\n'
-        f"【世界观】\n{world_text or '（无）'}\n\n"
-        f"【人物（基础设定与写本章之前沿本线累积的状态）】\n{char_text or '（无）'}\n\n"
-        f"【本章正文】\n{current}\n"
+    world_text = longform.world_prompt_text(book_name)
+    outline_text = books.read_outline(book_name)
+    style_ids = settings.get("selected_styles") or []
+    excerpts = _load_styles(
+        book_name,
+        style_ids,
+        prompt_chars_guess=5000,
+        output_tokens=1600,
+        max_total_chars=1600,
     )
-    messages = [
-        {"role": "system", "content": SYSTEM_RULES},
-        {"role": "user", "content": user},
-    ]
-    max_tokens = plan_max_tokens(system_and_user(messages), target_chars=1200, enable_thinking=enable_thinking)
-    async for event in stream_chat_with_retry(
-        messages,
-        llm_url=llm_url,
-        temperature=min(temperature, 0.4),
-        max_tokens=max_tokens,
-        enable_thinking=enable_thinking,
-        cancel_event=cancel_event,
-    ):
-        if event.kind == "done" and event.result:
-            parsed = longform.parse_consistency_output(event.result.content, known)
-            # Force chapter_id on proposals; never write them here.
-            for item in parsed["proposed_patches"]:
-                if not item.get("chapter_id"):
-                    item["chapter_id"] = cid
-            event.extra = {
-                "conflicts": parsed["conflicts"],
-                "proposed_patches": parsed["proposed_patches"],
-                "has_issues": parsed["has_issues"],
-                "written": False,
-            }
-        yield event
+    bodies: list[tuple[str, str]] = []
+    for cid in ids:
+        if explicit and chapter_text is not None:
+            current = chapter_text_for_llm(chapter_text)
+        else:
+            try:
+                current = chapter_text_for_llm(books.read_chapter(book_name, cid)["text"])
+            except books.BookError:
+                current = ""
+        if current:
+            bodies.append((cid, current))
+    if not bodies:
+        yield StreamEvent(kind="error", message="请先写下或生成本章正文，再检查")
+        return
+    ids = [cid for cid, _text in bodies]
+    prefix_chapter = len(ids) > 1
+    all_conflicts: list[dict] = find_duplicate_paragraphs(bodies)
+    all_patches: list[dict] = []
+    last_content = ""
+    last_result = None
+    if all_conflicts:
+        yield StreamEvent(
+            kind="status",
+            message=f"已标出 {len(all_conflicts)} 处重复或高度相似段落，正文未改",
+        )
+
+    for cid, current in bodies:
+        if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
+            yield StreamEvent(kind="cancelled", message="已停止检查")
+            return
+        if prefix_chapter:
+            yield StreamEvent(
+                kind="status",
+                message=f"正在审查第{cid}章的逻辑与文风…",
+                extra={"chapter": cid},
+            )
+        known = character_store.list_characters(book_name, cid, inclusive=False)
+        char_text = longform.character_prompt_text(book_name, cid, inclusive=False)
+        section = outline_section_for_chapter(book_name, cid, outline_text) or ""
+        synopsis_text = longform.synopsis_prompt_text(book_name, cid, include_self=False)
+        dup_notes = [
+            item["text"]
+            for item in all_conflicts
+            if item.get("kind") == "duplicate"
+            and (
+                item.get("chapter") == cid
+                or item.get("other_chapter") == cid
+                or cid in (item.get("text") or "")
+            )
+        ][:REVIEW_DUP_PROMPT_NOTES]
+        user = (
+            "请审查「本章正文」。只列出问题，不要改正文，不要写摘要或赞美。\n"
+            "审查三项：\n"
+            "1. 【重复】本章内部，或与其他章之间，明显复述的句子和段落。"
+            "下面「规则已标出的重复」供参考，可补充遗漏，不要否认已标出的条目。\n"
+            "2. 【逻辑】情节因果、人物行为、时间地点是否合理；是否与世界观、人物卡、本章大纲或前情矛盾。\n"
+            "3. 【文风】是否明显偏离文风样本的语气、句式与节奏。题材不同不算问题。"
+            "只标生硬说明腔、报告腔，或把样本里的人名/情节写进本章。\n"
+            "要求：\n"
+            "1. 不要擅自改正文，也不要直接改人物卡或世界观。\n"
+            "2. 若本章写出了人物状态的新变化，可在 proposed_patches 里建议补丁，等作者确认后再写入。\n"
+            "3. 若没有问题，conflicts 与 proposed_patches 都输出空数组。\n"
+            "4. 只输出一个 JSON 对象。conflicts 里每条 text 必须以【重复】【逻辑】或【文风】开头。格式如下：\n"
+            '{"conflicts":[{"text":"【逻辑】说明","related_character":"人名或空字符串"}],'
+            '"proposed_patches":[{"character_id":"c1","character_name":"人名","chapter_id":"'
+            + cid
+            + '","text":"建议写入的状态变化"}]}\n\n'
+            f"【世界观】\n{world_text or '（无）'}\n\n"
+            f"【人物（基础设定与写本章之前沿本线累积的状态）】\n{char_text or '（无）'}\n\n"
+            f"【本章大纲】\n{section or '（无）'}\n\n"
+            f"【前情摘要】\n{synopsis_text or '（无）'}\n\n"
+            f"【文风参考（只比语气与句式，禁止其中情节）】\n{_style_block(excerpts)}\n\n"
+            f"【规则已标出的重复】\n{chr(10).join(dup_notes) if dup_notes else '（无）'}\n\n"
+            f"【本章正文】\n{current}\n"
+        )
+        messages = [
+            {"role": "system", "content": SYSTEM_RULES},
+            {"role": "user", "content": user},
+        ]
+        max_tokens = plan_max_tokens(system_and_user(messages), target_chars=1800, enable_thinking=enable_thinking)
+        async for event in stream_chat_with_retry(
+            messages,
+            llm_url=llm_url,
+            temperature=min(temperature, 0.4),
+            max_tokens=max_tokens,
+            enable_thinking=enable_thinking,
+            cancel_event=cancel_event,
+        ):
+            if event.kind == "done" and event.result:
+                parsed = longform.parse_consistency_output(event.result.content, known)
+                conflicts = []
+                for item in parsed["conflicts"]:
+                    row = dict(item)
+                    row["chapter"] = cid
+                    if prefix_chapter and row.get("text"):
+                        row["text"] = f"第{cid}章：{row['text']}"
+                    conflicts.append(row)
+                patches = []
+                for item in parsed["proposed_patches"]:
+                    row = dict(item)
+                    if not row.get("chapter_id"):
+                        row["chapter_id"] = cid
+                    patches.append(row)
+                all_conflicts.extend(conflicts)
+                all_patches.extend(patches)
+                last_content = event.result.content
+                last_result = event.result
+                continue
+            elif event.kind == "cancelled":
+                yield event
+                return
+            elif event.kind == "error":
+                if prefix_chapter:
+                    all_conflicts.append(
+                        {
+                            "text": f"第{cid}章：{event.message}",
+                            "related_character": "",
+                            "chapter": cid,
+                        }
+                    )
+                    yield StreamEvent(kind="status", message=f"第{cid}章检查出错，已记下后继续")
+                    break
+                yield event
+                return
+            yield event
+
+    done = StreamEvent(kind="done", result=last_result or ChatResult(content=last_content), text=last_content)
+    done.extra = {
+        "conflicts": all_conflicts,
+        "proposed_patches": all_patches,
+        "has_issues": bool(all_conflicts or all_patches),
+        "written": False,
+        "chapters": ids,
+    }
+    yield done
 
 
 async def refresh_path_synopsis(
